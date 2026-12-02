@@ -1,12 +1,17 @@
 import datetime
+import json
+from uuid import uuid4
 from unittest import mock
 
 from django.conf import settings
 from django.contrib import admin
+from django.contrib.auth.models import AnonymousUser
+from django.core.exceptions import PermissionDenied
 from django.core.cache import cache
 from django.core.files.storage import storages
 from django.db.models.signals import post_save
 from django.test import RequestFactory, SimpleTestCase
+from django.urls import resolve, reverse
 from django.utils import timezone
 
 from city.models import City
@@ -280,3 +285,69 @@ class MoveEventToPostScoreTests(SimpleTestCase):
             with self.assertRaises(RuntimeError):
                 utils.move_event_to_post(self.model)
         self.assertNotIn(mock.call(id=7), self.model.objects.filter.call_args_list)
+
+
+class ReviewImportTests(SimpleTestCase):
+    def setUp(self):
+        self.factory = RequestFactory()
+        self.api = self.enter_api_mock()
+        self.user = mock.Mock(is_active=True, is_staff=True)
+        self.task_id = str(uuid4())
+        self.api.return_value = mock.Mock(json=lambda: {'task_id': self.task_id}), None
+
+    def enter_api_mock(self):
+        patcher = mock.patch('events.views.utils.channel_api_request')
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def dispatch(self, request, city='kzn', user=None):
+        request.city = city
+        request.user = self.user if user is None else user
+        match = resolve(request.path)
+        return match.func(request, **match.kwargs)
+
+    def start(self, **data):
+        return self.dispatch(self.factory.post(reverse('review_import'), {'city': 'kzn', **data}))
+
+    def test_url_takes_priority_and_preserves_query(self):
+        url = 'https://example.org/event/?a=1&b=2'
+        response = self.start(url=url, content='анонс')
+        self.assertEqual(json.loads(response.content), {'task_id': self.task_id})
+        self.api.assert_called_once_with({
+            'method': 'POST', 'api_url': 'api/ai/event-from-url/',
+            'params': {'city': 'kzn'}, 'data': {'url': url},
+        })
+
+    def test_text_preserves_full_content(self):
+        text = '  Первый анонс\nВторой анонс  '
+        self.assertEqual(self.start(content=text).status_code, 200)
+        self.api.assert_called_once_with({
+            'method': 'POST', 'api_url': 'api/ai/extract-events-from-text/',
+            'params': {'city': 'kzn'}, 'data': {'content': text, 'source': 'django'},
+        })
+
+    def test_invalid_input_and_city(self):
+        for data in ({'content': ' '}, {'url': 'file:///tmp/a'}, {'city': 'spb', 'content': 'x'}):
+            self.assertEqual(self.start(**data).status_code, 400)
+        req = self.factory.post(reverse('review_import'), {'city': 'all', 'content': 'x'})
+        self.assertEqual(self.dispatch(req, city='all').status_code, 400)
+        self.api.assert_not_called()
+
+    def test_status_resumes_same_task(self):
+        endpoint = reverse('review_import_status', args=[self.task_id])
+        statuses = [{'status': 'RETRY'}, {'status': 'success', 'result': {'status': 'exists'}}]
+        for body in statuses:
+            self.api.return_value = mock.Mock(json=lambda: body), None
+            response = self.dispatch(self.factory.get(endpoint, {'city': 'kzn'}))
+            self.assertEqual(json.loads(response.content), body)
+            self.api.assert_called_with({'method': 'GET', 'api_url': f'api/tasks/status/{self.task_id}',
+                                         'params': {'city': 'kzn', 'wait': 10}})
+
+    def test_staff_and_add_permission_required(self):
+        req = self.factory.post(reverse('review_import'), {'city': 'kzn', 'content': 'x'})
+        self.assertEqual(self.dispatch(req, user=AnonymousUser()).status_code, 302)
+        self.user.has_perm.return_value = False
+        self.user.has_perms.return_value = False
+        with self.assertRaises(PermissionDenied):
+            self.dispatch(req)
+        self.api.assert_not_called()

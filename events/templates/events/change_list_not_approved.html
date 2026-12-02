@@ -139,7 +139,196 @@
             <a class="button" href="{% url 'remove_old_events' %}">Remove old events</a>
             <a class="button" href="{% url 'update_all' %}">Update all (move + delete)</a>
             <a class="button" id="toggle_option" onclick="toggleSelection()">Request new events</a>
+            {% if perms.events.add_eventsnotapprovednew %}
+                <button type="button" class="button" id="review-open" aria-expanded="false" aria-controls="review-panel">Добавить по ссылке или тексту</button>
+            {% endif %}
         </div>
+        {% if perms.events.add_eventsnotapprovednew %}
+            <section id="review-panel" hidden>
+                {% if request.city == 'all' %}
+                    <p>Для добавления мероприятия выберите город в админке.</p>
+                {% else %}
+                    <form id="review-form" method="post" action="{% url 'review_import' %}" data-user="{{ user.pk }}">
+                        {% csrf_token %}
+                        <input type="hidden" name="city" value="{{ request.city }}">
+                        <p><label for="review-url">Ссылка на мероприятие</label><br>
+                            <input id="review-url" type="url" name="url" class="vURLField"></p>
+                        <p><label for="review-content">Текст анонса</label><br>
+                            <textarea id="review-content" name="content" rows="6" cols="60"></textarea></p>
+                        <button class="button" type="submit">Добавить на проверку</button>
+                        <button class="button" type="button" id="review-resume" hidden>Продолжить ожидание</button>
+                        <p id="review-message" role="status" style="white-space: pre-line"></p>
+                    </form>
+                {% endif %}
+            </section>
+            <script>
+                (() => {
+                    const toggle = document.getElementById('review-open');
+                    const panel = document.getElementById('review-panel');
+                    function show(open) {
+                        panel.hidden = !open;
+                        toggle.setAttribute('aria-expanded', String(open));
+                    }
+                    toggle.addEventListener('click', () => show(panel.hidden));
+
+                    const form = document.getElementById('review-form');
+                    if (!form) return;
+                    const {url, content, city} = form.elements;
+                    const submit = form.querySelector('[type=submit]');
+                    const resume = document.getElementById('review-resume');
+                    const message = document.getElementById('review-message');
+                    const key = `review-import:${form.dataset.user}:${city.value}`;
+                    let job = null;
+
+                    function lock(busy) {
+                        submit.disabled = busy;
+                        url.readOnly = content.readOnly = busy;
+                        resume.hidden = true;
+                    }
+
+                    async function request(endpoint, options) {
+                        const response = await fetch(endpoint, options);
+                        if (response.redirected) throw new Error('Войдите в админку и обновите страницу.');
+                        const data = await response.json();
+                        if (!response.ok) throw new Error(data.error || 'Ошибка запроса.');
+                        return data;
+                    }
+
+                    function finish(text) {
+                        sessionStorage.removeItem(key);
+                        job = null;
+                        message.textContent = text;
+                        lock(false);
+                    }
+
+                    function created(ids) {
+                        return Array.isArray(ids) && ids.length
+                            ? 'Добавлено на проверку. ID: ' + ids.join(', ')
+                            : 'API не вернул ID созданных карточек.';
+                    }
+
+                    async function complete(result) {
+                        if (job.kind === 'text') {
+                            if (result.created_ids?.length) finish(created(result.created_ids));
+                            else if (result.error) finish('Ошибка разбора: ' + result.error);
+                            else if (result.is_event === false) finish('В тексте не найдено мероприятие.');
+                            else finish('Новых карточек нет.');
+                            return;
+                        }
+                        switch (result.status) {
+                            case 'created':
+                                finish(created(result.created_ids));
+                                break;
+                            case 'exists':
+                                finish(['Уже есть', ...(result.existing || []).map(row =>
+                                    [row.title, 'ID: ' + row.id, row.status].filter(Boolean).join(' · ')
+                                )].join('\n'));
+                                break;
+                            case 'rejected':
+                                finish(['Заявка отклонена', ...(result.rejected || []).map(row =>
+                                    [row.title || row.note, row.reason].filter(Boolean).join(' — ')
+                                )].join('\n'));
+                                break;
+                            case 'rate_limited':
+                                finish('Достигнут лимит запросов.');
+                                break;
+                            case 'failed':
+                            case 'not_found':
+                                url.value = '';
+                                if (content.value.trim()) {
+                                    await start('text');
+                                } else {
+                                    const reason = result.error || (result.status === 'failed'
+                                        ? 'Ошибка разбора ссылки.' : 'По ссылке мероприятие не найдено.');
+                                    finish(reason + ' Вставьте текст анонса.');
+                                    content.focus();
+                                }
+                                break;
+                            default:
+                                finish('Неизвестный результат разбора ссылки: ' + result.status);
+                        }
+                    }
+
+                    async function poll() {
+                        lock(true);
+                        message.textContent = 'Ожидаем результат. ID задачи: ' + job.id;
+                        try {
+                            while (true) {
+                                const endpoint = new URL(encodeURIComponent(job.id) + '/', form.action);
+                                endpoint.searchParams.set('city', city.value);
+                                const data = await request(endpoint, {cache: 'no-store'});
+                                switch (data.status) {
+                                    case 'PENDING':
+                                    case 'STARTED':
+                                    case 'RETRY':
+                                        await new Promise(resolve => setTimeout(resolve, 500));
+                                        continue;
+                                    case 'success':
+                                        await complete(data.result);
+                                        return;
+                                    case 'failure':
+                                        finish(data.error || 'Ошибка выполнения задачи.');
+                                        return;
+                                    case 'REVOKED':
+                                        finish('Задача отменена.');
+                                        return;
+                                    default:
+                                        throw new Error('Неизвестный статус: ' + data.status);
+                                }
+                            }
+                        } catch (error) {
+                            message.textContent = 'Опрос прерван. ID задачи: ' + job.id + '\n' + error.message;
+                            resume.hidden = false;
+                        }
+                    }
+
+                    async function start(kind) {
+                        lock(true);
+                        message.textContent = 'Отправляем заявку…';
+                        try {
+                            // Clear the completed URL task before submitting its text fallback.
+                            sessionStorage.removeItem(key);
+                            job = null;
+                            const body = new FormData(form);
+                            if (kind === 'text') body.delete('url');
+                            else body.delete('content');
+                            const data = await request(form.action, {method: 'POST', body});
+                            job = {id: data.task_id, kind, url: url.value, content: content.value};
+                            sessionStorage.setItem(key, JSON.stringify(job));
+                            await poll();
+                        } catch (error) {
+                            message.textContent = error.message;
+                            if (job) {
+                                message.textContent += '\nID задачи: ' + job.id;
+                                resume.hidden = false;
+                            } else {
+                                lock(false);
+                            }
+                        }
+                    }
+
+                    form.addEventListener('submit', event => {
+                        event.preventDefault();
+                        if (submit.disabled) return;
+                        if (!url.value.trim() && !content.value.trim()) {
+                            message.textContent = 'Введите ссылку или текст анонса.';
+                            return;
+                        }
+                        start(url.value.trim() ? 'url' : 'text');
+                    });
+                    resume.addEventListener('click', poll);
+
+                    const saved = sessionStorage.getItem(key);
+                    if (saved) {
+                        job = JSON.parse(saved);
+                        url.value = job.url;
+                        content.value = job.content;
+                        show(true);
+                        poll();
+                    }
+                })();
+            </script>
+        {% endif %}
         <div id="siteSelection" style="display: none; flex-wrap: wrap; gap: 8px;">
             <a class="button" id="request_events" onclick="eventsFromSites()" style="background-color:green;">Request events!</a>
             <a class="button" id="mts" onclick="addItem('mts')">MTS event</a>

@@ -4,6 +4,8 @@ from . import views
 
 
 urlpatterns = [
+    path("review-import/", views.review_import, name="review_import"),
+    path("review-import/<uuid:task_id>/", views.review_import_status, name="review_import_status"),
     path("check_event_status/", views.check_event_status, name="check_event_status"),
     path("count_events_by_day/", views.count_events_by_day, name="count_events_by_day"),
     path("move_approved_events/", views.move_approved_events, name="move_approved_events"),
