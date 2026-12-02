@@ -351,3 +351,34 @@ class ReviewImportTests(SimpleTestCase):
         with self.assertRaises(PermissionDenied):
             self.dispatch(req)
         self.api.assert_not_called()
+
+
+class ModerationStatusDisplayTests(SimpleTestCase):
+    def test_new_and_proposed_use_same_status_column(self):
+        from .models import EventsNotApprovedProposed
+
+        for model in (EventsNotApprovedNew, EventsNotApprovedProposed):
+            with self.subTest(model=model):
+                column = admin.site.get_model_admin(model).status_color_display
+                self.assertIn("Pending", column(model(status="pending")))
+                self.assertIsNone(column(model(status=None)))
+
+
+class EventFilterCountTests(SimpleTestCase):
+    def test_hidden_counts_do_not_load_facet_queryset(self):
+        model_admin = admin.site.get_model_admin(EventsNotApprovedNew)
+        request = RequestFactory().get("/")
+        cl = mock.Mock(add_facets=False)
+        cl.get_queryset.side_effect = AssertionError("Hidden counts evaluated a queryset")
+        status_field, status_filter = model_admin.list_filter[0]
+        source_filter = next(f for f in model_admin.list_filter if getattr(f, "parameter_name", None) == "source_field")
+        filters = (
+            status_filter(EventsNotApprovedNew._meta.get_field(status_field), request, {},
+                          EventsNotApprovedNew, model_admin, status_field),
+            source_filter(request, {}, EventsNotApprovedNew, model_admin),
+        )
+        for spec in filters:
+            with self.subTest(spec=spec.title):
+                choices = list(spec.choices(cl))
+                self.assertGreater(len(choices), 1)
+                self.assertFalse(any("data-unread" in str(choice["display"]) for choice in choices))

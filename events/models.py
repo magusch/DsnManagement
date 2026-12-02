@@ -1,4 +1,5 @@
 import re
+from django.conf import settings
 
 from django.db import models
 from django.db.models import Q
@@ -83,7 +84,15 @@ class Source(models.TextChoices):
     OTHER = 'OTHER', 'Other'
 
 
-class EventsNotApprovedNew(models.Model):
+class ModerationStatusMixin:
+    def status_color(self):
+        if not self.status:
+            return self.status
+        status = Status(self.status)
+        return format_html('<span style="color: {};">{}</span>', css_color(status.color), status.label)
+
+
+class EventsNotApprovedNew(ModerationStatusMixin, models.Model):
     event_id = models.CharField(max_length=30)
     approved = models.BooleanField(default=False, blank=True) # Deprecated
     title = models.CharField(max_length=500)
@@ -149,19 +158,8 @@ class EventsNotApprovedNew(models.Model):
                 '<span style="color: {};">{}</span>', css_color('Green'), self.from_date.ctime()
             )
 
-    def status_color(self):
-        if self.status:
-            status_enum = Status(self.status)
-            return format_html(
-            '<span style="color: {};">{}</span>',
-                css_color(status_enum.color), status_enum.label
-            )
-        else:
-            return self.status
-    status_color.short_description = 'Status'
 
-
-class EventsNotApprovedProposed(models.Model):
+class EventsNotApprovedProposed(ModerationStatusMixin, models.Model):
     event_id = models.CharField(max_length=30, default=random_event_id)
     approved = models.BooleanField(default=False) # Deprecated
     title = models.CharField("Заголовок", max_length=500)
@@ -476,3 +474,19 @@ class Event(models.Model):
     def __str__(self):
         return self.title
 
+
+
+class EventReadBaseline(models.Model):
+    model_name = models.CharField(max_length=40, primary_key=True)
+    last_existing_pk = models.PositiveBigIntegerField()
+
+
+class EventListView(models.Model):
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    model_name = models.CharField(max_length=40)
+    event_pk = models.PositiveBigIntegerField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=("user", "model_name", "event_pk"), name="unique_event_list_view")
+        ]

@@ -1,9 +1,13 @@
 from django.urls import path
 
+from django.contrib import admin
+
+from .admin import event_read_counts
 from . import views
 
 
 urlpatterns = [
+    path("admin-read-counts/", admin.site.admin_view(event_read_counts), name="event_read_counts"),
     path("review-import/", views.review_import, name="review_import"),
     path("review-import/<uuid:task_id>/", views.review_import_status, name="review_import_status"),
     path("check_event_status/", views.check_event_status, name="check_event_status"),

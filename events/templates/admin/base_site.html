@@ -1,5 +1,63 @@
 {% extends "admin/base.html" %}
 
+{% block extrahead %}
+{{ block.super }}
+{% if user.is_staff %}
+<script data-counts-url="{% url 'event_read_counts' %}"
+        data-user="{{ user.pk }}" data-city="{{ request.city }}" data-page="{{ event_read_page }}" data-csrf="{{ csrf_token }}">
+(() => {
+    const {countsUrl, page, csrf, user, city} = document.currentScript.dataset;
+    async function updateCounts() {
+        if (document.visibilityState !== "visible") return;
+        document.removeEventListener("visibilitychange", refresh);
+        const menu = document.querySelectorAll(".app-events tr[class*='model-']");
+        if (!page && !menu.length) return;
+        const options = page ? {
+            method: "POST",
+            headers: {"X-CSRFToken": csrf},
+            body: new URLSearchParams({page}),
+        } : {};
+        const key = `dsn:event-counts:${user}`;
+        let counts;
+        try {
+            const saved = JSON.parse(localStorage.getItem(key));
+            if (!page && saved?.city === city && Date.now() < saved.expires) counts = saved.counts;
+        } catch { /* Storage may be disabled. */ }
+        if (!counts) {
+            const response = await fetch(countsUrl, options);
+            if (!response.ok) return;
+            counts = await response.json();
+            try {
+                localStorage.setItem(key, JSON.stringify({counts, city, expires: Date.now() + 30000}));
+            } catch { /* Counts still work without storage. */ }
+        }
+        for (const row of menu) {
+            const key = Array.from(row.classList).find(name => name.startsWith("model-")).slice(6);
+            const link = row.querySelector("th a");
+            if (link && counts[key]) {
+                const badge = document.createElement("span");
+                badge.title = "Непросмотренные";
+                badge.textContent = ` (${counts[key]})`;
+                link.append(badge);
+            }
+        }
+        if (page) {
+            for (const badge of document.querySelectorAll("[data-unread-remaining]")) {
+                const count = Number(badge.dataset.unreadRemaining);
+                badge.textContent = count ? ` (${count})` : "";
+            }
+        }
+    }
+    const refresh = () => updateCounts().catch(error => console.warn("Не удалось обновить счётчики мероприятий", error));
+    document.addEventListener("DOMContentLoaded", () => {
+        document.addEventListener("visibilitychange", refresh);
+        refresh();
+    }, {once: true});
+})();
+</script>
+{% endif %}
+{% endblock %}
+
 {% block title %}{{ title }} | {{ site_title|default:_('DSN admin') }}{% endblock %}
 
 {% block extrastyle %}

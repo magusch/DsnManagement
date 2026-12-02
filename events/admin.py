@@ -1,12 +1,25 @@
+from copy import copy
+
 from .helper.open_ai_helper import apply_manual_transfer, parse_breakdown, editorial_adjustment, pin_manual_schedule, manual_schedule_fits
 from django.contrib import admin, messages
 from django.contrib.admin.views.main import ChangeList
+from django.core import signing
+from django.core.exceptions import PermissionDenied
+from django.http import HttpResponseBadRequest, JsonResponse
+from django.views.decorators.http import require_http_methods
+from city.models import City
 from django.utils.translation import ngettext
 from django.utils.html import format_html
 from django.utils.http import urlencode
 from django.utils import timezone
-from django.db.models import Q, Case, When, Value, IntegerField
+from django.db.models import Case, Count, Exists, F, IntegerField, OuterRef, Q, Value, When
 from django.db.models.signals import post_save, post_delete
+
+
+from .models import (
+    Event, EventListView, EventReadBaseline, Events2Post, EventsNotApprovedNew,
+    EventsNotApprovedProposed, Parameter, PostingTime, Status, status_color,
+)
 
 
 SUMMARY_CACHE_KEY = 'events2post:summary:{city}'
@@ -24,7 +37,110 @@ def invalidate_events2post_summary(**kwargs):
                        for s in CATEGORY_SUMMARY_SCOPES for c in cities])
 
 
-class Events2PostChangeList(ChangeList):
+EVENT_MODELS = {model._meta.model_name: model for model in (
+    EventsNotApprovedNew, EventsNotApprovedProposed, Events2Post, Event,
+)}
+PAGE_SALT = "events.admin.changelist"
+
+
+def unread_condition(user, model_name):
+    baseline = EventReadBaseline.objects.filter(model_name=model_name).values("last_existing_pk")
+    seen = EventListView.objects.filter(user=user, model_name=model_name, event_pk=OuterRef("pk"))
+    return Q(pk__gt=baseline[:1]) & ~Exists(seen)
+
+
+class EventReadChangeList(ChangeList):
+    def get_results(self, request):
+        super().get_results(request)
+        self.result_list = self.result_list.annotate(
+            unread_for_user=unread_condition(request.user, self.model._meta.model_name)
+        )
+
+
+class EventReadAdminMixin:
+    def get_changelist(self, request, **kwargs):
+        return EventReadChangeList
+
+    def changelist_view(self, request, extra_context=None):
+        response = super().changelist_view(request, extra_context)
+        context = getattr(response, "context_data", None)
+        if context and "cl" in context:
+            ids = [row.pk for row in context["cl"].result_list if row.unread_for_user]
+            if ids:
+                context["event_read_page"] = signing.dumps(
+                    [request.user.pk, self.model._meta.model_name, ids], salt=PAGE_SALT, compress=True
+                )
+        return response
+
+
+class EventFacetCountsMixin:
+    def choices(self, changelist):
+        if not changelist.add_facets:
+            yield from super().choices(changelist)
+            return
+
+        qs = changelist.get_queryset(self.request, exclude_parameters=self.expected_parameters())
+        unread = unread_condition(self.request.user, qs.model._meta.model_name)
+        page_ids = [row.pk for row in changelist.result_list]
+        rows = qs.order_by().values(facet_group=self.group_expression()).annotate(
+            total=Count("pk"), unread=Count("pk", filter=unread),
+            remaining=Count("pk", filter=unread & ~Q(pk__in=page_ids)),
+        )
+        counts = {row["facet_group"]: row for row in rows}
+        plain = copy(changelist)
+        plain.add_facets = False
+        choices = iter(super().choices(plain))
+        yield next(choices)
+        for (value, _), choice in zip(self.group_choices(), choices):
+            row = counts.get(value, {})
+            before = row.get("unread", 0)
+            after = row.get("remaining", 0)
+            choice["display"] = format_html(
+                '{} — {}<span title="Непросмотренные" data-unread-remaining="{}">{}</span>',
+                choice["display"], row.get("total", 0), after, f" ({before})" if before else "",
+            )
+            yield choice
+
+
+class EventStatusFilter(EventFacetCountsMixin, admin.ChoicesFieldListFilter):
+    def group_expression(self):
+        return F("status")
+
+    def group_choices(self):
+        return self.field.flatchoices
+
+
+@require_http_methods(["GET", "POST"])
+def event_read_counts(request):
+    allowed = {
+        name: model for name, model in EVENT_MODELS.items()
+        if admin.site.get_model_admin(model).has_view_or_change_permission(request)
+    }
+    if request.method == "POST":
+        try:
+            user_id, name, ids = signing.loads(request.POST.get("page", ""), salt=PAGE_SALT)
+        except signing.BadSignature:
+            return HttpResponseBadRequest()
+        if user_id != request.user.pk or name not in allowed:
+            raise PermissionDenied
+        unread_ids = allowed[name].objects.filter(
+            unread_condition(request.user, name), pk__in=ids
+        ).values_list("pk", flat=True)
+        EventListView.objects.bulk_create(
+            [EventListView(user=request.user, model_name=name, event_pk=pk) for pk in unread_ids],
+            ignore_conflicts=True,
+        )
+
+    counts = []
+    for name, model in allowed.items():
+        qs = model.objects.filter(unread_condition(request.user, name))
+        if model is not Event and request.city != City.ALL:
+            qs = qs.filter(city_id=request.city)
+        counts.append(qs.order_by().values(label=Value(name)).annotate(total=Count("pk")).values_list("label", "total"))
+    return JsonResponse(dict(counts[0].union(*counts[1:], all=True)) if counts else {})
+
+
+class Events2PostChangeList(EventReadChangeList):
     """Treat the custom 'show' query param as a non-filter param so it
     survives pagination links but doesn't trigger IncorrectLookupParameters."""
 
@@ -34,7 +150,6 @@ class Events2PostChangeList(ChangeList):
         return lookup_params
 
 
-from .models import EventsNotApprovedNew, EventsNotApprovedProposed, Events2Post, PostingTime, Parameter, Event, Status, status_color
 
 post_save.connect(invalidate_events2post_summary, sender=Events2Post, dispatch_uid='events2post_summary_save')
 post_delete.connect(invalidate_events2post_summary, sender=Events2Post, dispatch_uid='events2post_summary_delete')
@@ -90,7 +205,7 @@ class FromDateFilter(admin.SimpleListFilter):
         return queryset
 
 
-class SourceFilter(admin.SimpleListFilter):
+class SourceFilter(EventFacetCountsMixin, admin.SimpleListFilter):
     title = 'Source Filter'
     parameter_name = 'source_field'
 
@@ -111,63 +226,32 @@ class SourceFilter(admin.SimpleListFilter):
     }
 
     def lookups(self, request, model_admin):
-        return [
-            ('timepad', 'Timepad'),
-            ('ticketscloud', 'Ticketscloud'),
-            ('radario', 'Radario'),
-            ('mts', 'MTS'),
-            ('qtickets', 'Qtickets'),
-            ('vk', 'VK'),
-            ('culture', 'Culture'),
-            ('kassir', 'Kassir'),
-            ('cfg', 'Cfg'),
-            ('afisha', 'Afisha'),
-            ('yandex', 'Yandex'),
-            ('tripster', 'Tripster'),
-            ('tg', 'Telegram'),
-            ('other', 'Other'),
-        ]
+        return [(key, label) for key, (label, _) in self.SOURCES.items()] + [('other', 'Other')]
+
+    def group_choices(self):
+        return self.lookup_choices
+
+    def group_expression(self):
+        return Case(
+            *(When(event_id__startswith=prefix, then=Value(key))
+              for key, (_, prefix) in self.SOURCES.items()),
+            default=Value('other'),
+        )
 
     def queryset(self, request, queryset):
-        if self.value() == 'timepad':
-            return queryset.filter(event_id__startswith='TIMEPAD-')
-        elif self.value() == 'ticketscloud':
-            return queryset.filter(event_id__startswith='TC-')
-        elif self.value() == 'qtickets':
-            return queryset.filter(event_id__startswith='QT-')
-        elif self.value() == 'radario':
-            return queryset.filter(event_id__startswith='RADARIO-')
-        elif self.value() == 'mts':
-            return queryset.filter(event_id__startswith='MTS-')
-        elif self.value() == 'vk':
-            return queryset.filter(event_id__startswith='VK-')
-        elif self.value() == 'culture':
-            return queryset.filter(event_id__startswith='CLTR-')
-        elif self.value() == 'kassir':
-            return queryset.filter(event_id__startswith='KASSIR-')
-        elif self.value() == 'cfg':
-            return queryset.filter(event_id__startswith='CFG-')
-        elif self.value() == 'afisha':
-            return queryset.filter(event_id__startswith='AFISHA-')
-        elif self.value() == 'yandex':
-            return queryset.filter(event_id__startswith='YA-')
-        elif self.value() == 'tripster':
-            return queryset.filter(event_id__startswith='TRIPSTER-')
-        elif self.value() == 'tg':
-            return queryset.filter(event_id__startswith='TG-')
-        elif self.value() == 'other':
-            q_objects = Q()
-            for key, info in self.SOURCES.items():
-                prefix = info[1]
-                q_objects |= Q(event_id__startswith=prefix)
-            return queryset.exclude(q_objects)
+        value = self.value()
+        if value in self.SOURCES:
+            return queryset.filter(event_id__startswith=self.SOURCES[value][1])
+        if value == 'other':
+            return queryset.alias(source_group=self.group_expression()).filter(source_group='other')
+        return queryset
 
 
-class EventsAdmin(CityScopedAdmin, admin.ModelAdmin):
+class EventsAdmin(EventReadAdminMixin, CityScopedAdmin, admin.ModelAdmin):
     change_list_template = "events/change_list_not_approved.html"
 
     list_display = ["title", "status_color_display", "from_date_order", open_url, "score"]
-    list_filter = ["status", FromDateFilter, SourceFilter, "explored_date"]
+    list_filter = [("status", EventStatusFilter), FromDateFilter, SourceFilter, "explored_date"]
     search_fields = ["title", "post"]
     actions = ["approve_event", "moderate_events", "recalculate_scores", "mark_as_rejected", "mark_as_spam", "mark_as_duplicate"]
     ordering = ["-explored_date", "-from_date"]
@@ -283,7 +367,7 @@ class Events2PostAdminForm(forms.ModelForm):
         fields = '__all__'
 
 
-class Events2PostAdmin(CityScopedAdmin, admin.ModelAdmin):
+class Events2PostAdmin(EventReadAdminMixin, CityScopedAdmin, admin.ModelAdmin):
     change_list_template = "events/change_list_approved.html"
     change_form_template = "events/change_form.html"
 
@@ -792,4 +876,7 @@ admin.site.register(EventsNotApprovedProposed, EventsAdmin)
 admin.site.register(PostingTime, PostingTimesAdmin)
 admin.site.register(Events2Post, Events2PostAdmin)
 admin.site.register(Parameter, ParametersAdmin)
-admin.site.register(Event)
+
+@admin.register(Event)
+class ArchivedEventAdmin(EventReadAdminMixin, admin.ModelAdmin):
+    pass
