@@ -1,3 +1,4 @@
+from .helper.open_ai_helper import apply_manual_transfer, parse_breakdown, editorial_adjustment, pin_manual_schedule, manual_schedule_fits
 from django.contrib import admin, messages
 from django.contrib.admin.views.main import ChangeList
 from django.utils.translation import ngettext
@@ -8,16 +9,19 @@ from django.db.models import Q, Case, When, Value, IntegerField
 from django.db.models.signals import post_save, post_delete
 
 
-SUMMARY_CACHE_KEY = 'events2post:summary'
-CATEGORY_SUMMARY_CACHE_KEY = 'events2post:category_summary:{scope}'
+SUMMARY_CACHE_KEY = 'events2post:summary:{city}'
+CATEGORY_SUMMARY_CACHE_KEY = 'events2post:category_summary:{scope}:{city}'
 CATEGORY_SUMMARY_SCOPES = ('upcoming', 'past', 'all', 'default')
 
 
 def invalidate_events2post_summary(**kwargs):
     from django.core.cache import cache
+    from city.models import get_cities
 
-    cache.delete_many([SUMMARY_CACHE_KEY] +
-                      [CATEGORY_SUMMARY_CACHE_KEY.format(scope=s) for s in CATEGORY_SUMMARY_SCOPES])
+    cities = list(get_cities())  # includes 'all'
+    cache.delete_many([SUMMARY_CACHE_KEY.format(city=c) for c in cities] +
+                      [CATEGORY_SUMMARY_CACHE_KEY.format(scope=s, city=c)
+                       for s in CATEGORY_SUMMARY_SCOPES for c in cities])
 
 
 class Events2PostChangeList(ChangeList):
@@ -38,6 +42,7 @@ post_delete.connect(invalidate_events2post_summary, sender=Events2Post, dispatch
 
 from . import utils
 from django import forms
+from city.admin_mixins import CityScopedAdmin
 from .widgets import PlaceAutocompleteWidget
 from .helper.colors import css_color
 
@@ -47,6 +52,12 @@ def open_url(obj):
 
 
 open_url.short_description = "URL"
+
+
+
+def _locked_event_rows(queryset):
+    """Lock event rows without inherited nullable admin joins."""
+    return queryset.select_related(None).select_for_update(of=('self',))
 
 
 class FromDateFilter(admin.SimpleListFilter):
@@ -152,7 +163,7 @@ class SourceFilter(admin.SimpleListFilter):
             return queryset.exclude(q_objects)
 
 
-class EventsAdmin(admin.ModelAdmin):
+class EventsAdmin(CityScopedAdmin, admin.ModelAdmin):
     change_list_template = "events/change_list_not_approved.html"
 
     list_display = ["title", "status_color_display", "from_date_order", open_url, "score"]
@@ -272,7 +283,7 @@ class Events2PostAdminForm(forms.ModelForm):
         fields = '__all__'
 
 
-class Events2PostAdmin(admin.ModelAdmin):
+class Events2PostAdmin(CityScopedAdmin, admin.ModelAdmin):
     change_list_template = "events/change_list_approved.html"
     change_form_template = "events/change_form.html"
 
@@ -300,9 +311,10 @@ class Events2PostAdmin(admin.ModelAdmin):
         "change_status_to_ReadyToPost",
         "change_status_to_Spam",
         "change_status_to_OnlyApi",
+        "allow_automatic_routing",
         "mark_as_duplicate",
         'transfer_events_to_site',
-        utils.post_date_order_by_queue,
+        'post_date_order_by_queue',
         'text_post_check',
         'upload_image_s3'
     ]
@@ -376,7 +388,7 @@ class Events2PostAdmin(admin.ModelAdmin):
         extra_context['filter_ready_to_post_url'] = self._build_url(request, {'status__exact': 'ReadyToPost'})
         extra_context['show_upcoming_url'] = self._build_url(request, {'show': 'upcoming'}, drop=['all'])
         extra_context['show_past_url'] = self._build_url(request, {'show': 'past'}, drop=['all'])
-        extra_context['status_summary'], extra_context['date_counts'] = self._get_summary()
+        extra_context['status_summary'], extra_context['date_counts'] = self._get_summary(request)
         extra_context['category_summary'] = self._get_category_summary(request)
         extra_context['category_clear_url'] = self._build_url(request, {}, drop=[self.CATEGORY_PARAM])
         extra_context['active_category_id'] = request.GET.get(self.CATEGORY_PARAM, '')
@@ -395,17 +407,18 @@ class Events2PostAdmin(admin.ModelAdmin):
         query_string = urlencode(query_params, doseq=True)
         return f'{base_url}?{query_string}' if query_string else base_url
 
-    def _get_summary(self):
+    def _get_summary(self, request):
         """Status counters and upcoming/past/all counters in one query."""
         from django.db.models import Count
         from django.core.cache import cache
 
-        cached = cache.get(SUMMARY_CACHE_KEY)
+        cache_key = SUMMARY_CACHE_KEY.format(city=self.selected_city(request))
+        cached = cache.get(cache_key)
         if cached is not None:
             return cached
 
         now = timezone.now()
-        row = Events2Post.objects.aggregate(
+        row = self.scope_by_city(request, Events2Post.objects.all()).aggregate(
             **{f'status_{key}': Count('id', filter=Q(status=key)) for key in self.SUMMARY_STATUS_KEYS},
             # upcoming должен совпадать с тем, что показывает get_queryset(show=upcoming)
             upcoming=Count('id', filter=Q(to_date__gte=now, status__in=self.UPCOMING_STATUSES)),
@@ -416,13 +429,13 @@ class Events2PostAdmin(admin.ModelAdmin):
                           for key in self.SUMMARY_STATUS_KEYS if row[f'status_{key}'] > 0]
         date_counts = {key: row[key] for key in ('upcoming', 'past', 'all')}
         result = (status_summary, date_counts)
-        cache.set(SUMMARY_CACHE_KEY, result, self.SUMMARY_CACHE_TTL)
+        cache.set(cache_key, result, self.SUMMARY_CACHE_TTL)
         return result
 
     def _base_queryset_for_date_filter(self, request):
         """Mirror get_queryset's date/visibility logic but ignore category — used
         for sidebar counters so they reflect the active date scope."""
-        qs = Events2Post.objects.all()
+        qs = self.scope_by_city(request, Events2Post.objects.all())
         show = request.GET.get('show')
         if show == 'upcoming':
             return qs.filter(to_date__gte=timezone.now(), status__in=self.UPCOMING_STATUSES)
@@ -442,7 +455,7 @@ class Events2PostAdmin(admin.ModelAdmin):
             scope = show
         else:
             scope = 'all' if request.GET.get('all') == 'true' else 'default'
-        cache_key = CATEGORY_SUMMARY_CACHE_KEY.format(scope=scope)
+        cache_key = CATEGORY_SUMMARY_CACHE_KEY.format(scope=scope, city=self.selected_city(request))
 
         counts = cache.get(cache_key)
         if counts is None:
@@ -488,8 +501,65 @@ class Events2PostAdmin(admin.ModelAdmin):
         return [status_order, "queue"]
 
 
+    def _manual_transfer(self, queryset, target):
+        from django.db import transaction
+        with transaction.atomic():
+            rows = list(_locked_event_rows(queryset).only('id', 'status', 'score', 'score_breakdown', 'post_date'))
+            for event in rows:
+                apply_manual_transfer(event, target)
+            queryset.model.objects.bulk_update(rows, ['status', 'score', 'score_breakdown', 'post_date'])
+        return len(rows)
+
+    @admin.action(description="Разрешить автоматический выбор канала/API")
+    def allow_automatic_routing(self, request, queryset):
+        from django.db import transaction
+        with transaction.atomic():
+            rows = list(_locked_event_rows(queryset).only('id', 'score_breakdown', 'score'))
+            for event in rows:
+                bd = dict(parse_breakdown(event.score_breakdown) or {})
+                old_adjustment = bd.get('rating_adjustment', 0)
+                bd.pop('manual_transfer', None)
+                bd.pop('manual_schedule', None)
+                manual = dict(bd.get('manual') or {})
+                manual.pop('target', None)
+                bd['manual'] = manual
+                bd['routing'] = {'reason': 'low_priority'}
+                adjustment = editorial_adjustment(bd)
+                if event.score is not None:
+                    bd['base_total'] = bd.get('base_total', event.score - old_adjustment)
+                    event.score = max(0, min(100, bd['base_total'] + adjustment))
+                    bd['total'] = event.score
+                bd['rating_adjustment'] = adjustment
+                event.score_breakdown = bd
+            queryset.model.objects.bulk_update(rows, ['score_breakdown', 'score'])
+        self.message_user(request, f"Автовыбор разрешён для {len(rows)} событий.")
+
+    def save_model(self, request, obj, form, change):
+        if change and 'status' in form.changed_data and obj.status in ('ReadyToPost', 'OnlyApi'):
+            apply_manual_transfer(obj, obj.status)
+        elif 'score_breakdown' in form.changed_data:
+            bd = dict(parse_breakdown(obj.score_breakdown) or {})
+            previous = parse_breakdown(Events2Post.objects.filter(pk=obj.pk).values_list('score_breakdown', flat=True).first()) or {} if change else {}
+            adjustment = editorial_adjustment(bd)
+            if obj.score is not None:
+                bd['base_total'] = bd.get('base_total', obj.score - previous.get('rating_adjustment', 0))
+                obj.score = max(0, min(100, bd['base_total'] + adjustment))
+                bd['total'] = obj.score
+            bd['rating_adjustment'] = adjustment
+            obj.score_breakdown = bd
+        if change and obj.status == 'ReadyToPost' and {'queue', 'post_date'} & set(form.changed_data):
+            if 'queue' in form.changed_data and 'post_date' not in form.changed_data:
+                slots = request.__dict__.get('_dsn_queue_slots')
+                if slots is None:
+                    slots = dict(Events2Post.objects.filter(city_id=obj.city_id, status='ReadyToPost')
+                                 .values_list('queue', 'post_date'))
+                    request._dsn_queue_slots = slots
+                obj.post_date = slots.get(obj.queue, obj.post_date)
+            pin_manual_schedule(obj)
+        super().save_model(request, obj, form, change)
+
     def change_status_to_ReadyToPost(self, request, queryset):
-        updated = queryset.update(status="ReadyToPost")
+        updated = self._manual_transfer(queryset, "ReadyToPost")
         self.message_user(
             request,
             ngettext(
@@ -515,7 +585,7 @@ class Events2PostAdmin(admin.ModelAdmin):
         )
 
     def change_status_to_OnlyApi(self, request, queryset):
-        updated = queryset.update(status="OnlyApi")
+        updated = self._manual_transfer(queryset, "OnlyApi")
         self.message_user(
             request,
             ngettext(
@@ -541,20 +611,37 @@ class Events2PostAdmin(admin.ModelAdmin):
         )
     mark_as_duplicate.short_description = "Mark as Duplicate"
 
-    utils.post_date_order_by_queue.acts_on_all = True
+    def post_date_order_by_queue(self, request, queryset):
+        city = self.collection_city(request)
+        if city:
+            try:
+                utils.post_date_order_by_queue(city=city)
+            except ValueError as error:
+                self.message_user(request, str(error), messages.ERROR)
+    post_date_order_by_queue.short_description = "Post date order by queue"
+    post_date_order_by_queue.acts_on_all = True
 
 
-    # Change queue of events by round (1->2, 2->3, 3->1)
+    # Rotate explicit placements from an immutable snapshot.
     def change_queue(self, request, queryset):
-        len_que = len(queryset)
-        for i in range(len_que):
-            u = i + 1
-            if i == (len_que - 1):
-                u = 0
-            queryset.filter(event_id=queryset[i].event_id).update(
-                queue=queryset[u].queue
-            )
-        utils.post_date_order_by_queue(self, request, queryset)
+        from django.db import transaction
+        city = self.collection_city(request)
+        if city is None:
+            return
+        with transaction.atomic():
+            rows = list(_locked_event_rows(queryset.filter(city_id=city)).order_by('queue', 'pk'))
+            if len(rows) < 2 or any(e.status != 'ReadyToPost' for e in rows):
+                self.message_user(request, 'Выбери минимум два события ReadyToPost.', messages.WARNING)
+                return
+            placements = [(e.queue, e.post_date) for e in rows]
+            if any(not manual_schedule_fits(e, placements[(i + 1) % len(rows)][1]) for i, e in enumerate(rows)):
+                self.message_user(request, 'Перестановка невозможна: дата публикации вне срока мероприятия.', messages.ERROR)
+                return
+            for index, event in enumerate(rows):
+                event.queue, event.post_date = placements[(index + 1) % len(rows)]
+                pin_manual_schedule(event)
+            queryset.model.objects.bulk_update(rows, ['queue', 'post_date', 'score_breakdown'])
+        self.message_user(request, f'Позиции {len(rows)} событий переставлены и закреплены.', messages.SUCCESS)
 
     change_queue.short_description = "Change event place"
 
@@ -671,7 +758,7 @@ class Events2PostAdmin(admin.ModelAdmin):
 weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 
-class PostingTimesAdmin(admin.ModelAdmin):
+class PostingTimesAdmin(CityScopedAdmin, admin.ModelAdmin):
 
     list_filter = ["kind", "start_weekday"]
     ordering = ["start_weekday", "posting_time"]
@@ -686,7 +773,8 @@ class PostingTimesAdmin(admin.ModelAdmin):
     list_display = ["id", weekdays, "posting_time", "kind"]
 
 
-class ParametersAdmin(admin.ModelAdmin):
+class ParametersAdmin(CityScopedAdmin, admin.ModelAdmin):
+    city_shared = True
     list_display = ['site', 'parameter_name', 'value', 'commentary']
     list_editable = ['value', 'commentary']
     actions = ["copy",]

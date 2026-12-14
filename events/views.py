@@ -6,25 +6,36 @@ from django.utils import formats, timezone
 from django.http import HttpResponse, JsonResponse
 from django.contrib.admin.views.decorators import staff_member_required
 from django.shortcuts import redirect, get_object_or_404
+from django.contrib.auth.decorators import permission_required
+from django.core.exceptions import ValidationError
+from django.core.validators import URLValidator
+from django.views.decorators.cache import never_cache
+from django.views.decorators.http import require_GET, require_POST
 from django.views.decorators.csrf import csrf_exempt
 from django.template import loader
 from django.contrib import messages
+
+from city.context import city_context, city_from_request
+from city.models import City
 
 from .models import EventsNotApprovedNew, EventsNotApprovedProposed, Events2Post, Parameter, Event, PostingTime
 
 from . import utils
 
+from .helper.load_parameters import merge_city_parameters
 from .helper.open_ai_helper import OpenAIHelper
 import threading
 from django.db import close_old_connections
 from types import SimpleNamespace
 
 
-def _run_in_background(target, *args, **kwargs):
+def _run_in_background(target, *args, city=None, **kwargs):
+    # The thread doesn't inherit the request's timezone override — enter the city again.
     def _wrapper():
         try:
             close_old_connections()
-            target(*args, **kwargs)
+            with city_context(city):
+                target(*args, **kwargs)
         finally:
             close_old_connections()
     threading.Thread(target=_wrapper, daemon=True).start()
@@ -70,15 +81,17 @@ def check_event_status(request):
 
 @staff_member_required
 def count_events_by_day(request):
-    answer = json.dumps(utils.count_events_by_day())
+    answer = json.dumps(utils.count_events_by_day(city_from_request(request)))
     return HttpResponse(answer)
 
 @staff_member_required
 def move_approved_events(request):
+    city = city_from_request(request)
+
     def _do_move():
-        utils.move_event_to_post(EventsNotApprovedNew)
-        utils.move_event_to_post(EventsNotApprovedProposed)
-    _run_in_background(_do_move)
+        utils.move_event_to_post(EventsNotApprovedNew, city)
+        utils.move_event_to_post(EventsNotApprovedProposed, city)
+    _run_in_background(_do_move, city=city)
     if 'HTTP_REFERER' in request.META:
         response = redirect(request.META['HTTP_REFERER'])
     else:
@@ -99,11 +112,13 @@ def transfer_posted_events_to_site(request):
 
 @staff_member_required
 def remove_old_events(request):
+    city = city_from_request(request)
+
     def _do_delete():
-        utils.delete_old_events(EventsNotApprovedNew)
-        utils.delete_old_events(EventsNotApprovedProposed)
-        utils.delete_old_events(Events2Post)
-    _run_in_background(_do_delete)
+        utils.delete_old_events(EventsNotApprovedNew, city)
+        utils.delete_old_events(EventsNotApprovedProposed, city)
+        utils.delete_old_events(Events2Post, city)
+    _run_in_background(_do_delete, city=city)
     if 'HTTP_REFERER' in request.META:
         response = redirect(request.META['HTTP_REFERER'])
     else:
@@ -111,25 +126,25 @@ def remove_old_events(request):
     return response
 
 
-def _refresh_event_posting_time(ids, body=""):
+def _refresh_event_posting_time(ids, city, body=""):
     req = SimpleNamespace(body=body)
-    qs = Events2Post.objects.filter(id__in=ids).order_by("queue")
-    return utils.refresh_posting_time(None, req, queryset=qs)
+    qs = Events2Post.objects.filter(id__in=ids, city_id=city).order_by("queue")
+    return utils.refresh_posting_time(None, req, queryset=qs, city=city)
 
 
-def _fill_posting_time(kind, body=""):
+def _fill_posting_time(kind, city, body=""):
     """Returns [(pk, aware datetime)] of the rows that got a new time."""
     if kind == PostingTime.KIND_DIGEST:
         from content_generator.utils import refresh_digest_posting_time
 
-        return [(s.pk, s.scheduled_time) for s in refresh_digest_posting_time()]
+        return [(s.pk, s.scheduled_time) for s in refresh_digest_posting_time(city)]
 
     event_ids = list(
-        Events2Post.objects.filter(status="ReadyToPost")
+        Events2Post.objects.filter(status="ReadyToPost", city_id=city)
         .order_by("queue")
         .values_list("id", flat=True)
     )
-    return [(e.pk, e.post_date) for e in _refresh_event_posting_time(event_ids, body)]
+    return [(e.pk, e.post_date) for e in _refresh_event_posting_time(event_ids, city, body)]
 
 
 @csrf_exempt
@@ -145,9 +160,10 @@ def fill_empty_post_time(request):
         return JsonResponse({"error": f"Unknown kind: {kind}"}, status=400)
 
     body_str = request.body.decode("utf-8", errors="ignore") if request.method == "GET" else ""
+    city = city_from_request(request)
 
     if request.headers.get("x-requested-with") == "XMLHttpRequest":
-        updated = _fill_posting_time(kind, body_str)
+        updated = _fill_posting_time(kind, city, body_str)
         return JsonResponse({
             "kind": kind,
             "count": len(updated),
@@ -162,7 +178,7 @@ def fill_empty_post_time(request):
             ],
         })
 
-    _run_in_background(_fill_posting_time, kind, body_str)
+    _run_in_background(_fill_posting_time, kind, city, body_str, city=city)
 
     if 'HTTP_REFERER' in request.META:
         return redirect(request.META['HTTP_REFERER'])
@@ -171,27 +187,28 @@ def fill_empty_post_time(request):
 
 @staff_member_required
 def update_all(request):
+    city = city_from_request(request)
+
     def _do_update_all():
         try:
-            utils.move_event_to_post(EventsNotApprovedNew)
-            utils.move_event_to_post(EventsNotApprovedProposed)
+            utils.move_event_to_post(EventsNotApprovedNew, city)
+            utils.move_event_to_post(EventsNotApprovedProposed, city)
 
             ids = list(
-                Events2Post.objects.filter(status="ReadyToPost")
+                Events2Post.objects.filter(status="ReadyToPost", city_id=city)
                 .order_by("queue")
                 .values_list("id", flat=True)
             )
-            _refresh_event_posting_time(ids)
+            _refresh_event_posting_time(ids, city)
 
-            utils.post_date_order_by_queue()
-            utils.delete_old_events(EventsNotApprovedNew)
-            utils.delete_old_events(EventsNotApprovedProposed)
-            utils.delete_old_events(Events2Post)
+            utils.delete_old_events(EventsNotApprovedNew, city)
+            utils.delete_old_events(EventsNotApprovedProposed, city)
+            utils.delete_old_events(Events2Post, city)
             utils.move_event_to_site(Events2Post)
         finally:
             pass
 
-    _run_in_background(_do_update_all)
+    _run_in_background(_do_update_all, city=city)
 
     if 'HTTP_REFERER' in request.META:
         response = redirect(request.META['HTTP_REFERER'])
@@ -205,7 +222,8 @@ def update_all(request):
 @staff_member_required
 def get_parameters(request):
     if request.method == "GET":
-        prms = Parameter.objects
+        city = city_from_request(request)
+        prms = Parameter.objects.filter(city_id__in=[city, City.ALL])
 
         if 'site' in request.GET:
             prms = prms.filter(site=request.GET['site'])
@@ -213,9 +231,7 @@ def get_parameters(request):
         if 'name' in request.GET:
             prms = prms.filter(parameter_name=request.GET['name'])
 
-        params_in_db = []
-        for row in prms.values():
-            params_in_db.append(row)
+        params_in_db = merge_city_parameters(list(prms.values()), city)
         return HttpResponse(json.dumps(params_in_db))
 
 # From post text to html
@@ -262,14 +278,14 @@ def remake_post(request, id=0, save=0):
 @csrf_exempt
 @staff_member_required
 def remake_post_ai(request, id=0, save=0):
-    ai = OpenAIHelper()
     if request.method == "POST":
         event_dict = dict(request.POST)
 
         for k, v in event_dict.items():
             event_dict[k] = v[0]
 
-        new_event_data = ai.new_event_data(event_dict)
+        city = event_dict.get('city_id') or event_dict.get('city') or city_from_request(request)
+        new_event_data = OpenAIHelper(city).new_event_data(event_dict)
         return HttpResponse(json.dumps([new_event_data]))
 
     if request.method == "GET" and id != 0:
@@ -285,7 +301,7 @@ def remake_post_ai(request, id=0, save=0):
         # new_post = utils.make_a_post_text(event, save)
         event = get_object_or_404(Events2Post, pk=id)
 
-        new_event_data = ai.new_event_data(event.__dict__)
+        new_event_data = OpenAIHelper(event.city_id).new_event_data(event.__dict__)
 
         return HttpResponse(json.dumps([new_event_data]))
 
@@ -294,7 +310,9 @@ def remake_post_ai(request, id=0, save=0):
 
 @staff_member_required
 def check_posts(request):
-    ready_to_post_events = Events2Post.objects.filter(status="ReadyToPost").order_by("queue").all()
+    ready_to_post_events = (Events2Post.objects
+                            .filter(status="ReadyToPost", city_id=city_from_request(request))
+                            .order_by("queue"))
     result = []
 
     for event in ready_to_post_events:
@@ -314,16 +332,95 @@ def check_posts(request):
     return HttpResponse(answer)
 
 
+def _review_import_api(data):
+    response, error = utils.channel_api_request(data)
+    if error:
+        if response is not None and response.status_code == 429:
+            return None, 'Request limit reached.'
+        return None, f'ChannelBot error: {error}'
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return None, 'ChannelBot returned an invalid response.'
+    return body, None
+
+
+def _review_import_error(message, status=400):
+    return JsonResponse({'error': message}, status=status)
+
+
+@staff_member_required
+@permission_required('events.add_eventsnotapprovednew', raise_exception=True)
+@require_POST
+def review_import(request):
+    city = request.city
+    if city == City.ALL or request.POST.get('city') != city:
+        return _review_import_error('Select a city in the admin and reload this page.')
+    url = request.POST.get('url', '').strip()
+    content = request.POST.get('content', '')
+    if url:
+        try:
+            URLValidator(schemes=['http', 'https'])(url)
+        except ValidationError:
+            return _review_import_error('Enter a full event URL starting with http:// or https://.')
+        endpoint = 'event-from-url'
+        payload = {'url': url}
+    elif content.strip():
+        endpoint = 'extract-events-from-text'
+        payload = {'content': content, 'source': 'django'}
+    else:
+        return _review_import_error('Enter an event URL or paste the announcement text.')
+
+    body, error = _review_import_api({'method': 'POST', 'api_url': f'api/ai/{endpoint}/',
+                        'params': {'city': city}, 'data': payload})
+    if error or not body.get('task_id'):
+        return _review_import_error(error or 'ChannelBot did not return a task ID.', 502)
+    return JsonResponse({'task_id': body['task_id']})
+
+
+@staff_member_required
+@permission_required('events.add_eventsnotapprovednew', raise_exception=True)
+@require_GET
+@never_cache
+def review_import_status(request, task_id):
+    if request.city == City.ALL or request.GET.get('city') != request.city:
+        return _review_import_error('Select the city where you started the import to resume status checks.')
+    body, error = _review_import_api({'method': 'GET', 'api_url': f'api/tasks/status/{task_id}',
+                        'params': {'city': request.city, 'wait': 10}})
+    if error:
+        return _review_import_error(error, 502)
+    return JsonResponse(body)
+
+
+def add_city_to_proxy_request(data, request):
+    """Put the city into a body forwarded to the bot, unless the body has one.
+
+    Admin JS may name the city (an edit form sends its row's city — in the
+    "all cities" mode the switcher has none); otherwise the switcher's city.
+    """
+    city = data.pop('city', None) or (request.city if request.city != City.ALL else None)
+    payload = data.get('data')
+    if city and data.get('method', 'GET').upper() in ('POST', 'PUT', 'PATCH') and isinstance(payload, dict):
+        payload.setdefault('city', city)
+    return data
+
+
 @csrf_exempt
 @staff_member_required
 def proxy_request_to_channel_api(request):
     if request.method == "POST":
 
-        data = json.loads(request.body)
+        data = add_city_to_proxy_request(json.loads(request.body), request)
         response, error = utils.channel_api_request(data)
 
-        if response:
-            return JsonResponse(response.json(), status=response.status_code)
+        if response is not None:
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = {"error": error or response.text}
+            return JsonResponse(payload, status=response.status_code, safe=False)
         else:
             return JsonResponse({"error": error}, status=502)
     else:

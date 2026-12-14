@@ -64,6 +64,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # Application definition
 
 INSTALLED_APPS = [
+    "city",
     "events",
     "place",
     "category",
@@ -74,6 +75,7 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    "django.contrib.gis",
     'storages',
 ]
 
@@ -84,6 +86,7 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "city.middleware.CityMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
@@ -104,6 +107,7 @@ TEMPLATES = [
                 "django.template.context_processors.request",
                 "django.contrib.auth.context_processors.auth",
                 "django.contrib.messages.context_processors.messages",
+                "city.context_processors.city",
             ],
         },
     },
@@ -112,6 +116,7 @@ TEMPLATES = [
 WSGI_APPLICATION = "dsn_django.wsgi.application"
 
 DATABASES = {"default": connection_url.config(DATABASE_URL)}
+DATABASES["default"]["ENGINE"] = "django.contrib.gis.db.backends.postgis"
 DATABASES["default"].update(
     CONN_MAX_AGE=60,  # reuse connections between requests (new connection costs ~2s to remote DB)
     CONN_HEALTH_CHECKS=True,  # drop a stale reused connection instead of failing the request
@@ -187,3 +192,22 @@ STORAGES = {
 
 # STATICFILES_STORAGE = "whitenoise.storage.CompressedStaticFilesStorage"
 
+
+
+# Send request exceptions to container stderr even with DEBUG=False.
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'request_error': {'format': '{asctime} {levelname} {name}: {message}', 'style': '{'},
+    },
+    'handlers': {
+        'request_stderr': {
+            'class': 'logging.StreamHandler', 'level': 'ERROR',
+            'formatter': 'request_error',
+        },
+    },
+    'loggers': {
+        'django.request': {'handlers': ['request_stderr'], 'level': 'ERROR', 'propagate': False},
+    },
+}

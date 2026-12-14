@@ -1,7 +1,9 @@
 from django.db import models
+from django.contrib.gis.db import models as gis_models
 from django.utils.translation import gettext_lazy as _
 from django.core.exceptions import ValidationError
 
+from city.models import city_field
 from events.helper.markdown_v2 import escape_v2, escape_v2_url
 
 
@@ -14,6 +16,11 @@ class Place(models.Model):
     image_upload = models.ImageField(upload_to='place_images/', blank=True, null=True)
     place_metro = models.CharField(max_length=500, blank=True,)
     place_city = models.CharField(max_length=500, default='SPb', blank=True,)
+    latitude = models.FloatField(null=True, blank=True)
+    longitude = models.FloatField(null=True, blank=True)
+    geocoding_status = models.CharField(max_length=30, null=True, blank=True)
+    geocoded_at = models.DateTimeField(null=True, blank=True)
+    geocoding_metadata = models.JSONField(null=True, blank=True)
     category = models.CharField(
         max_length=500, blank=True,
         help_text="Категория, которая присваивается всем мероприятиям этой площадки",
@@ -32,6 +39,7 @@ class Place(models.Model):
         max_length=500, blank=True,
         help_text="Район как пришёл из источника. Вспомогательный сигнал для привязки к district.",
     )
+    city = city_field()
 
     def clean(self):
         if self.main_place_id and self.main_place_id == self.id:
@@ -174,6 +182,9 @@ class PlaceKeyword(models.Model):
 
 class District(models.Model):
     name = models.CharField(max_length=200)
+    boundary = gis_models.MultiPolygonField(
+        srid=4326, null=True, blank=True, verbose_name="Граница района",
+    )
     place_city = models.CharField(
         max_length=500, default='SPb', blank=True,
     )
@@ -182,6 +193,7 @@ class District(models.Model):
         related_name='children',
         help_text="Вышестоящий район/округ/область. Пусто = верхний уровень.",
     )
+    city = city_field()
 
     class Meta:
         constraints = [
@@ -194,6 +206,8 @@ class District(models.Model):
     def clean(self):
         if self.parent_id and self.parent_id == self.id:
             raise ValidationError("Район не может быть собственным родителем (parent).")
+        if self.boundary is not None and (self.boundary.empty or not self.boundary.valid):
+            raise ValidationError({"boundary": "Граница района должна быть непустым корректным полигоном."})
 
     def __str__(self):
         return f"{self.name} ({self.place_city})"

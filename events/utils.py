@@ -7,6 +7,8 @@ from typing import Generator, List
 from django.utils import timezone
 from django.forms.models import model_to_dict
 
+from city.models import City
+
 from .models import Events2Post, PostingTime, Event
 
 from .helper.post_helper import PostHelper
@@ -83,91 +85,70 @@ def _postin_times(target_time: datetime=None):
         yield from next(times)
 
 
-def refresh_posting_time(self, request, queryset):
-    """
-    Parameters
-    ----------
-    queryset : list
-        список с записями в таблице.
-
-    Returns the events whose post_date was set.
-    """
-    try:
-        body = request.body.decode('utf-8') if isinstance(request.body, bytes) else request.body
-        last_date = datetime.datetime.fromisoformat(body.strip())
-    except (ValueError, UnicodeDecodeError):
-        last_date = None
-
-    times = _postin_times(last_date)
-
-    updated = []
-    for event in queryset:
-        # if event.post_date is None:
-        #     pass
-        #
-        # else:
-        #     pass
-
-        last_post = (
-            Events2Post.objects.filter(status="ReadyToPost")
-            .filter(queue__lt=event.queue)
-            .order_by("-post_date")
-            .first()
-        )
-        if not last_post or not last_post.post_date:
-            last_post_time = timezone.now()
-        else:
-            last_post_time = last_post.post_date
-
-        post_time = good_post_time(last_post_time)
-        if post_time is None:  # no active event slots — keep the dates as they are
-            break
-        event.post_date = post_time
-        event.save()
-        updated.append(event)
-
-    return updated
+def refresh_posting_time(self, request, queryset, city=City.SPB):
+    """Use the shared planner for every city schedule refresh."""
+    response, error = channel_api_request({
+        'api_url': 'api/events/schedule/channel/', 'method': 'POST',
+        'params': {'city': city, 'dry_run': 'false', 'reselect': 'false'},
+    })
+    if error:
+        raise RuntimeError(f'Channel schedule failed: {error}')
+    result = response.json()
+    if result.get('skipped') not in (None, 'no_event_slots'):
+        raise RuntimeError(f"Channel schedule skipped: {result['skipped']}")
+    ids = [item['id'] for item in result.get('assignments', [])]
+    return list(Events2Post.objects.filter(id__in=ids, city_id=city).order_by('post_date'))
 
 
-# Order by queue and change post_time in this order
-def post_date_order_by_queue(*kwargs):
-    query_post_date_ordered = Events2Post.objects.filter(status="ReadyToPost").order_by(
-        "post_date"
-    )
-    query_post_date_ordered_list = [pd.post_date for pd in query_post_date_ordered]
-    query_queue_ordered = Events2Post.objects.filter(status="ReadyToPost").order_by("queue")
-    for i, event in enumerate(query_queue_ordered):
+def post_date_order_by_queue(city=City.SPB):
+    """Explicitly apply queue order to existing dates, without AI reselection."""
+    from django.db import transaction
+    from .helper.open_ai_helper import pin_manual_schedule, manual_schedule_fits
+    with transaction.atomic():
+        rows = list(Events2Post.objects.filter(city_id=city, status='ReadyToPost', post_date__isnull=False)
+                    .select_for_update().order_by('queue', 'pk'))
+        dates = sorted(e.post_date for e in rows)
+        if any(not manual_schedule_fits(e, date) for e, date in zip(rows, dates)):
+            raise ValueError('Порядок не изменён: дата публикации вне срока мероприятия.')
+        for event, date in zip(rows, dates):
+            event.post_date = date
+            pin_manual_schedule(event)
+        Events2Post.objects.bulk_update(rows, ['post_date', 'score_breakdown'])
+    return rows
 
-        event.post_date = query_post_date_ordered_list[0]
-        query_post_date_ordered_list.pop(0)
-        event.save()
 
-
-def last_post_date():
+def last_post_date(city=City.SPB):
     last_post_event = (
-        Events2Post.objects.filter(status="ReadyToPost").filter(post_date__isnull=False).order_by("-post_date").first()
+        Events2Post.objects.filter(status="ReadyToPost", city_id=city)
+        .filter(post_date__isnull=False).order_by("-post_date").first()
     )
     if last_post_event:
         last_queue_event = Events2Post.objects.order_by("-queue").first()
         last_queue = last_queue_event.queue if last_queue_event else 0
         try:
-            post_time = good_post_time(last_post_event.post_date)
+            post_time = good_post_time(last_post_event.post_date, city)
         except (AttributeError, ValueError, TypeError):
-            post_time = good_post_time(timezone.now())
+            post_time = good_post_time(timezone.now(), city)
         return post_time, last_queue + 2
 
-    post_time = empty_queryset()
+    post_time = empty_queryset(city)
     return post_time, 1
 
 
 def _serialize_for_api(value):
     if isinstance(value, (datetime.datetime, datetime.date)):
         return value.isoformat()
+    if hasattr(value, 'tolist'):  # embedding comes from the DB as a numpy array
+        return value.tolist()
     return value
 
 
+SCORE_FIELDS = ["score", "score_breakdown", "embedding", "embedding_model"]
+
+
 # Move Events form not approved table to table with approved Events2Post
-def move_event_to_post(Events_model):
+def move_event_to_post(Events_model, city=None):
+    """city=None moves approved events of every city."""
     event2post_list = [
         "event_id",
         "title",
@@ -183,10 +164,14 @@ def move_event_to_post(Events_model):
         "explored_date",
         "from_date",
         "to_date",
-        "source"
+        "source",
+        *SCORE_FIELDS,
     ]
 
-    events_list = list(Events_model.objects.filter(approved=True))
+    approved = Events_model.objects.filter(approved=True)
+    if city is not None:
+        approved = approved.filter(city_id=city)
+    events_list = list(approved)
     if not events_list:
         return
 
@@ -196,6 +181,8 @@ def move_event_to_post(Events_model):
         event_dict['prepared_text'] = event_dict.get('post', '')
         if event.place is not None:
             event_dict['place_id'] = event.place.id
+        # The bot saves every item as its own city.
+        event_dict['city'] = event.city_id
         payload_events.append({k: _serialize_for_api(v) for k, v in event_dict.items()})
 
     response, error = channel_api_request({
@@ -221,18 +208,19 @@ def move_event_to_post(Events_model):
 
         if saved_ids:
             Events_model.objects.filter(id__in=saved_ids).delete()
-
-        if not failed_events:
-            return
     else:
         failed_events = events_list
 
-    post_date, queue = last_post_date()
+    if not failed_events:
+        return
 
     for event in failed_events:
+        post_date, queue = last_post_date(event.city_id)
         event_dict = model_to_dict(event, fields=event2post_list)
         event_dict['prepared_text'] = event_dict['post']
+        event_dict['city_id'] = event.city_id
         ev = make_a_post_text(event_dict)
+        event_dict['embedding_updated_at'] = event.embedding_updated_at
         event_dict['post'] = ev['post']
         event_dict['place_id'] = ev['place'] if ev['place'] is not None else (event.place.id if event.place is not None else None)
         if 'main_category_id' in ev:
@@ -243,9 +231,8 @@ def move_event_to_post(Events_model):
         Events2Post.objects.create(
             status="ReadyToPost", post_date=post_date, queue=queue, **event_dict
         )
-        post_date, queue = last_post_date()
-
-    Events_model.objects.filter(id__in=[e.id for e in failed_events]).delete()
+        # Delete each row right after its copy exists, so a failure further on keeps the rest.
+        Events_model.objects.filter(id=event.id).delete()
 
 
 def move_event_to_site(events_model):
@@ -289,13 +276,14 @@ def _slot_at(day, slot):
     return timezone.make_aware(datetime.datetime.combine(day, slot.posting_time))
 
 
-def next_slot(after, kind=PostingTime.KIND_EVENT, max_days=14):
-    """First slot of the given kind strictly later than `after`."""
+def next_slot(after, kind=PostingTime.KIND_EVENT, city=City.SPB, max_days=14):
+    """First slot of the given kind and city strictly later than `after`."""
     local_after = timezone.localtime(after)
     day = local_after.date()
     for shift in range(max_days + 1):
         slots = PostingTime.objects.filter(
             kind=kind,
+            city_id=city,
             start_weekday__lte=day.weekday(),
             end_weekday__gte=day.weekday(),
         )
@@ -308,30 +296,34 @@ def next_slot(after, kind=PostingTime.KIND_EVENT, max_days=14):
     return None
 
 
-def good_post_time(last_post_time):
+def good_post_time(last_post_time, city=City.SPB):
     if last_post_time <= timezone.now():
         last_post_time = timezone.now()
-    return next_slot(last_post_time)
+    return next_slot(last_post_time, city=city)
 
 
 # take posting time for last event
 
 
-def empty_queryset():
+def empty_queryset(city=City.SPB):
     tomorrow = timezone.localtime() + timezone.timedelta(days=1)
     start_of_tomorrow = tomorrow.replace(hour=0, minute=0, second=0, microsecond=0)
-    return next_slot(start_of_tomorrow - timezone.timedelta(microseconds=1))
+    return next_slot(start_of_tomorrow - timezone.timedelta(microseconds=1), city=city)
 
 
-def delete_old_events(Events_model):
+def delete_old_events(Events_model, city=None):
+    """city=None cleans every city."""
     if Events_model == Events2Post:
         return
     today = timezone.now()
-    Events_model.objects.filter(to_date__lt=today).delete()
+    old = Events_model.objects.filter(to_date__lt=today)
+    if city is not None:
+        old = old.filter(city_id=city)
+    old.delete()
 
 
-def count_events_by_day(*kwargs):
-    query_post_date_ordered = Events2Post.objects.filter(status="ReadyToPost").order_by(
+def count_events_by_day(city=City.SPB):
+    query_post_date_ordered = Events2Post.objects.filter(status="ReadyToPost", city_id=city).order_by(
         "queue"
     )
     check_day = timezone.now().date()
@@ -375,11 +367,10 @@ def make_a_post_text(event, save=0):
             remake_event_data['main_category'] = remaked_event['main_category']
         price_text = event.price
     elif type(event) == dict:
-        import datetime as _dt
         serializable = {
-            k: v.isoformat() if isinstance(v, (_dt.datetime, _dt.date)) else v
-            for k, v in event.items()
+            k: _serialize_for_api(v) for k, v in event.items() if k != 'city_id'
         }
+        serializable['city'] = event.get('city_id') or City.SPB
         response, error = channel_api_request({
             "api_url": "api/events/make_post/",
             "method": "POST",
@@ -409,22 +400,30 @@ def make_a_post_text(event, save=0):
     return remake_event_data
 
 
+_CHANNEL_API_METHODS = {'GET', 'POST', 'PUT', 'PATCH', 'DELETE'}
+
+
 def channel_api_request(data):
     url = CHANNEL_API_URL + data['api_url']
     headers = {
         'Authorization': f"Bearer {CHANNEL_API_TOKEN}",
     }
     method = data.get('method', 'GET').upper()
+    if method not in _CHANNEL_API_METHODS:
+        return None, f"Unsupported method {method!r}"
+
+    kwargs = {'headers': headers, 'timeout': 30}
+    if method in ('POST', 'PUT', 'PATCH'):
+        kwargs['json'] = data.get('data')
+    if data.get('params'):
+        kwargs['params'] = data['params']
 
     try:
-        if method == 'POST':
-            response = requests.post(url, headers=headers, json=data.get('data'), timeout=30)
-        else:
-            response = requests.get(url, headers=headers, timeout=30)
+        response = getattr(requests, method.lower())(url, **kwargs)
     except requests.RequestException as e:
         return None, str(e)
 
-    if response.status_code != 200:
+    if not 200 <= response.status_code < 300:
         try:
             detail = response.json().get('detail', response.text)
         except Exception:

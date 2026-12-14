@@ -7,6 +7,7 @@ from django.utils.safestring import mark_safe
 from django.utils import timezone as django_tz
 
 from events.helper.datetime_helper import weekday_name, month_name
+from city.models import City
 from events.models import PostingTime
 from events.utils import channel_api_request, next_slot
 
@@ -156,11 +157,12 @@ def generate_post(events, template):
     return "\n\n---\n\n".join(blocks)
 
 
-def event_selection_by_filter_id(filter_id):
+def event_selection_by_filter_id(filter_id, city):
+    # Themes are shared: the city says whose events to select.
     data = {
         "api_url": "api/content_generator_event_selection/",
         "method": "POST",
-        "data": {"filter_set_id": filter_id[0]}
+        "data": {"filter_set_id": filter_id[0], "city": city}
     }
 
     response, error = channel_api_request(data)
@@ -187,14 +189,14 @@ def generate_post_api(event_selection_id, template_id):
         return True
 
 
-def theme_post_api(filter_set_id=None, dry_run=False):
+def theme_post_api(city, filter_set_id=None, dry_run=False):
     """Ask the channel API to build a themed digest post.
 
     Without filter_set_id the API picks the least-recently-posted active theme.
     Returns (result_dict, error_message) — result is the raw API JSON
     (usually {'message': ..., 'task_id': ...}).
     """
-    payload = {"filter_set_id": filter_set_id, "dry_run": bool(dry_run)}
+    payload = {"filter_set_id": filter_set_id, "dry_run": bool(dry_run), "city": city}
 
     response, error = channel_api_request({
         "api_url": "api/content-generator/theme-post/",
@@ -210,7 +212,7 @@ def theme_post_api(filter_set_id=None, dry_run=False):
         return None, "Невалидный ответ от API"
 
 
-def refresh_digest_posting_time():
+def refresh_digest_posting_time(city=City.SPB):
     """Put pending digests into the `digest` PostingTime slots, one per slot.
 
     Pending = not posted and ReadyToPost (overdue ones included — they need a new
@@ -220,13 +222,13 @@ def refresh_digest_posting_time():
     from .models import PostingSchedule
 
     pending = PostingSchedule.objects.filter(
-        is_posted=False, status="ReadyToPost"
+        is_posted=False, status="ReadyToPost", city_id=city
     ).order_by("scheduled_time", "id")
 
     updated = []
     slot_time = django_tz.now()
     for schedule in pending:
-        slot_time = next_slot(slot_time, kind=PostingTime.KIND_DIGEST)
+        slot_time = next_slot(slot_time, kind=PostingTime.KIND_DIGEST, city=city)
         if slot_time is None:
             break
         schedule.scheduled_time = slot_time

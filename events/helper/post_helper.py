@@ -6,8 +6,7 @@ from .datetime_helper import weekday_name, month_name
 from .markdown_v2 import escape_v2, escape_v2_url
 
 from category.models import SubCategory
-
-import pytz
+from city.models import City, city_timezone, get_city
 
 from datetime import datetime
 
@@ -18,10 +17,12 @@ EXHIBITION_MIN_DAYS = 8
 
 class PostHelper:
     def __init__(self, event):
-        self.TIMEZONE = pytz.timezone("Europe/Moscow")
         if type(event) == dict:
             event = DictAsMethods(event)
         self.event = event
+        # Dict events and old rows may have no city — they are SPb.
+        self.city_id = getattr(event, 'city_id', None) or City.SPB
+        self.TIMEZONE = city_timezone(self.city_id)
         self.dates_to_right_tz()
 
         from .load_parameters import ParametersManager
@@ -117,7 +118,7 @@ class PostHelper:
 
         address_line = self.address_markdown()
 
-        footer_link = self.param_manager.get_parameter('finish_link')
+        footer_link = self.param_manager.get_parameter('finish_link', self.city_id)
         if not footer_link:
             footer_link = ''
         else:
@@ -156,7 +157,7 @@ class PostHelper:
     def address_markdown(self):
         address_line = None
 
-        need_address_line_url = self.param_manager.get_parameter('need_address_line_url')
+        need_address_line_url = self.param_manager.get_parameter('need_address_line_url', self.city_id)
         if need_address_line_url:
             if need_address_line_url.lower() in ('true', '1'):
                 need_address_line_url = True
@@ -170,7 +171,7 @@ class PostHelper:
 
         if address_line is None:
             raw_address = self.event.address
-            addresses = address_from_places(raw_address)
+            addresses = address_from_places(raw_address, self.city_id)
 
             if addresses:
                 address_line = addresses[0].place.markdown_address(need_address_line_url)
@@ -179,7 +180,9 @@ class PostHelper:
             else:
                 escaped_addr = escape_v2(self.event.address)
                 if need_address_line_url:
-                    addr_url = escape_v2_url(f"https://2gis.ru/spb/search/{self.event.address}")
+                    city = get_city(self.city_id)
+                    slug = city.dgis_slug if city and city.dgis_slug else City.SPB
+                    addr_url = escape_v2_url(f"https://2gis.ru/{slug}/search/{self.event.address}")
                     address_line = f"[{escaped_addr}]({addr_url})"
                 else:
                     address_line = escaped_addr
@@ -188,7 +191,7 @@ class PostHelper:
 
     def place_id(self):
         raw_address = self.event.address
-        addresses = address_from_places(raw_address)
+        addresses = address_from_places(raw_address, self.city_id)
         if hasattr(self.event, 'place_id'):
             if self.event.place_id is None and addresses:
                 self.event.place_id = addresses[0].place.id
