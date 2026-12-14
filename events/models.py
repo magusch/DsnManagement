@@ -149,6 +149,8 @@ class EventsNotApprovedNew(ModerationStatusMixin, models.Model):
         return self.explored_date <= timezone.now() - timezone.timedelta(days=2)
 
     def from_date_color(self):
+        if self.from_date is None:
+            return None
         if (self.from_date - timezone.now()).days < 3:
             return format_html(
                 '<span style="color: {};">{}</span>', css_color('Orange'), self.from_date.ctime()

@@ -95,6 +95,10 @@ class AdminHtmlTests(SimpleTestCase):
         for name in used:
             self.assertEqual(palette.count(f"--dsn-c-{name}:"), 3, name)  # light + 2 dark blocks
 
+    def test_not_approved_from_date_color_without_date(self):
+        event = EventsNotApprovedNew(title="t", from_date=None)
+        self.assertIsNone(event.from_date_color())
+
     def test_not_approved_from_date_color(self):
         event = EventsNotApprovedNew(title="t", from_date=timezone.now(), to_date=timezone.now())
         self.assertIn("color: var(--dsn-c-orange, Orange);", event.from_date_color())
