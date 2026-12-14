@@ -336,14 +336,14 @@ def _review_import_api(data):
     response, error = utils.channel_api_request(data)
     if error:
         if response is not None and response.status_code == 429:
-            return None, 'Достигнут лимит запросов.'
-        return None, f'Ошибка ChannelBot: {error}'
+            return None, 'Request limit reached.'
+        return None, f'ChannelBot error: {error}'
     try:
         body = response.json()
     except ValueError:
         body = None
     if not isinstance(body, dict):
-        return None, 'ChannelBot вернул некорректный ответ.'
+        return None, 'ChannelBot returned an invalid response.'
     return body, None
 
 
@@ -357,26 +357,26 @@ def _review_import_error(message, status=400):
 def review_import(request):
     city = request.city
     if city == City.ALL or request.POST.get('city') != city:
-        return _review_import_error('Выберите город в админке и обновите страницу.')
+        return _review_import_error('Select a city in the admin and reload this page.')
     url = request.POST.get('url', '').strip()
     content = request.POST.get('content', '')
     if url:
         try:
             URLValidator(schemes=['http', 'https'])(url)
         except ValidationError:
-            return _review_import_error('Введите полную ссылку на мероприятие (http или https).')
+            return _review_import_error('Enter a full event URL starting with http:// or https://.')
         endpoint = 'event-from-url'
         payload = {'url': url}
     elif content.strip():
         endpoint = 'extract-events-from-text'
         payload = {'content': content, 'source': 'django'}
     else:
-        return _review_import_error('Введите ссылку или текст анонса.')
+        return _review_import_error('Enter an event URL or paste the announcement text.')
 
     body, error = _review_import_api({'method': 'POST', 'api_url': f'api/ai/{endpoint}/',
                         'params': {'city': city}, 'data': payload})
     if error or not body.get('task_id'):
-        return _review_import_error(error or 'ChannelBot не вернул ID задачи.', 502)
+        return _review_import_error(error or 'ChannelBot did not return a task ID.', 502)
     return JsonResponse({'task_id': body['task_id']})
 
 
@@ -386,7 +386,7 @@ def review_import(request):
 @never_cache
 def review_import_status(request, task_id):
     if request.city == City.ALL or request.GET.get('city') != request.city:
-        return _review_import_error('Для продолжения выберите исходный город в админке.')
+        return _review_import_error('Select the city where you started the import to resume status checks.')
     body, error = _review_import_api({'method': 'GET', 'api_url': f'api/tasks/status/{task_id}',
                         'params': {'city': request.city, 'wait': 10}})
     if error:

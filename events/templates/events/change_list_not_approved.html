@@ -140,23 +140,23 @@
             <a class="button" href="{% url 'update_all' %}">Update all (move + delete)</a>
             <a class="button" id="toggle_option" onclick="toggleSelection()">Request new events</a>
             {% if perms.events.add_eventsnotapprovednew %}
-                <button type="button" class="button" id="review-open" aria-expanded="false" aria-controls="review-panel">Добавить по ссылке или тексту</button>
+                <button type="button" class="button" id="review-open" aria-expanded="false" aria-controls="review-panel">Add event from URL or text</button>
             {% endif %}
         </div>
         {% if perms.events.add_eventsnotapprovednew %}
             <section id="review-panel" hidden>
                 {% if request.city == 'all' %}
-                    <p>Для добавления мероприятия выберите город в админке.</p>
+                    <p>Select a city to add an event.</p>
                 {% else %}
                     <form id="review-form" method="post" action="{% url 'review_import' %}" data-user="{{ user.pk }}">
                         {% csrf_token %}
                         <input type="hidden" name="city" value="{{ request.city }}">
-                        <p><label for="review-url">Ссылка на мероприятие</label><br>
+                        <p><label for="review-url">Event URL</label><br>
                             <input id="review-url" type="url" name="url" class="vURLField"></p>
-                        <p><label for="review-content">Текст анонса</label><br>
+                        <p><label for="review-content">Announcement text</label><br>
                             <textarea id="review-content" name="content" rows="6" cols="60"></textarea></p>
-                        <button class="button" type="submit">Добавить на проверку</button>
-                        <button class="button" type="button" id="review-resume" hidden>Продолжить ожидание</button>
+                        <button class="button" type="submit">Submit for review</button>
+                        <button class="button" type="button" id="review-resume" hidden>Resume status checks</button>
                         <p id="review-message" role="status" style="white-space: pre-line"></p>
                     </form>
                 {% endif %}
@@ -188,9 +188,9 @@
 
                     async function request(endpoint, options) {
                         const response = await fetch(endpoint, options);
-                        if (response.redirected) throw new Error('Войдите в админку и обновите страницу.');
+                        if (response.redirected) throw new Error('Sign in to the admin and reload this page.');
                         const data = await response.json();
-                        if (!response.ok) throw new Error(data.error || 'Ошибка запроса.');
+                        if (!response.ok) throw new Error(data.error || 'Request failed.');
                         return data;
                     }
 
@@ -203,16 +203,16 @@
 
                     function created(ids) {
                         return Array.isArray(ids) && ids.length
-                            ? 'Добавлено на проверку. ID: ' + ids.join(', ')
-                            : 'API не вернул ID созданных карточек.';
+                            ? 'Submitted for review. Event IDs: ' + ids.join(', ')
+                            : 'The API did not return any new event IDs.';
                     }
 
                     async function complete(result) {
                         if (job.kind === 'text') {
                             if (result.created_ids?.length) finish(created(result.created_ids));
-                            else if (result.error) finish('Ошибка разбора: ' + result.error);
-                            else if (result.is_event === false) finish('В тексте не найдено мероприятие.');
-                            else finish('Новых карточек нет.');
+                            else if (result.error) finish('Could not read the announcement: ' + result.error);
+                            else if (result.is_event === false) finish('No events found in the announcement.');
+                            else finish('No new events were created.');
                             return;
                         }
                         switch (result.status) {
@@ -220,17 +220,17 @@
                                 finish(created(result.created_ids));
                                 break;
                             case 'exists':
-                                finish(['Уже есть', ...(result.existing || []).map(row =>
+                                finish(['Already in the database', ...(result.existing || []).map(row =>
                                     [row.title, 'ID: ' + row.id, row.status].filter(Boolean).join(' · ')
                                 )].join('\n'));
                                 break;
                             case 'rejected':
-                                finish(['Заявка отклонена', ...(result.rejected || []).map(row =>
+                                finish(['Submission rejected', ...(result.rejected || []).map(row =>
                                     [row.title || row.note, row.reason].filter(Boolean).join(' — ')
                                 )].join('\n'));
                                 break;
                             case 'rate_limited':
-                                finish('Достигнут лимит запросов.');
+                                finish('Request limit reached.');
                                 break;
                             case 'failed':
                             case 'not_found':
@@ -239,19 +239,19 @@
                                     await start('text');
                                 } else {
                                     const reason = result.error || (result.status === 'failed'
-                                        ? 'Ошибка разбора ссылки.' : 'По ссылке мероприятие не найдено.');
-                                    finish(reason + ' Вставьте текст анонса.');
+                                        ? 'Could not read the event page.' : 'No events found at this URL.');
+                                    finish(reason + ' Paste the announcement text.');
                                     content.focus();
                                 }
                                 break;
                             default:
-                                finish('Неизвестный результат разбора ссылки: ' + result.status);
+                                finish('Unexpected URL import result: ' + result.status);
                         }
                     }
 
                     async function poll() {
                         lock(true);
-                        message.textContent = 'Ожидаем результат. ID задачи: ' + job.id;
+                        message.textContent = 'Waiting for the result. Task ID: ' + job.id;
                         try {
                             while (true) {
                                 const endpoint = new URL(encodeURIComponent(job.id) + '/', form.action);
@@ -267,24 +267,24 @@
                                         await complete(data.result);
                                         return;
                                     case 'failure':
-                                        finish(data.error || 'Ошибка выполнения задачи.');
+                                        finish(data.error || 'The import task failed.');
                                         return;
                                     case 'REVOKED':
-                                        finish('Задача отменена.');
+                                        finish('The import task was canceled.');
                                         return;
                                     default:
-                                        throw new Error('Неизвестный статус: ' + data.status);
+                                        throw new Error('Unknown task status: ' + data.status);
                                 }
                             }
                         } catch (error) {
-                            message.textContent = 'Опрос прерван. ID задачи: ' + job.id + '\n' + error.message;
+                            message.textContent = 'Status checks interrupted. Task ID: ' + job.id + '\n' + error.message;
                             resume.hidden = false;
                         }
                     }
 
                     async function start(kind) {
                         lock(true);
-                        message.textContent = 'Отправляем заявку…';
+                        message.textContent = 'Submitting…';
                         try {
                             // Clear the completed URL task before submitting its text fallback.
                             sessionStorage.removeItem(key);
@@ -299,7 +299,7 @@
                         } catch (error) {
                             message.textContent = error.message;
                             if (job) {
-                                message.textContent += '\nID задачи: ' + job.id;
+                                message.textContent += '\nTask ID: ' + job.id;
                                 resume.hidden = false;
                             } else {
                                 lock(false);
@@ -311,7 +311,7 @@
                         event.preventDefault();
                         if (submit.disabled) return;
                         if (!url.value.trim() && !content.value.trim()) {
-                            message.textContent = 'Введите ссылку или текст анонса.';
+                            message.textContent = 'Enter an event URL or paste the announcement text.';
                             return;
                         }
                         start(url.value.trim() ? 'url' : 'text');
