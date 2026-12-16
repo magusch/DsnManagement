@@ -137,7 +137,7 @@ class PostingSchedule(models.Model):
     status = models.CharField(
         max_length=15,
         choices=(("ReadyToPost", "Ready To Post"), ("Posted", "Posted"),
-                 ("ForFuture", "For Future"), ("Spam", "Spam")),
+                 ("ForFuture", "For Future"), ("Skipped", "Пропущен"), ("Spam", "Spam")),
         default="ReadyToPost",
         db_index=True
     )

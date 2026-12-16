@@ -126,12 +126,12 @@ class SlotFilter(admin.SimpleListFilter):
         now = timezone.now()
         value = self.value()
         if value == 'upcoming':
-            return queryset.filter(is_posted=False, scheduled_time__gte=now)
+            return queryset.filter(is_posted=False, scheduled_time__gte=now).exclude(status='Skipped')
         if value == 'today':
             local_today = timezone.localtime(now).date()
             return queryset.filter(scheduled_time__date=local_today)
         if value == 'overdue':
-            return queryset.filter(is_posted=False, scheduled_time__lt=now - PUBLISH_GRACE)
+            return queryset.filter(is_posted=False, scheduled_time__lt=now - PUBLISH_GRACE).exclude(status='Skipped')
         if value == 'posted':
             return queryset.filter(is_posted=True)
         return queryset
@@ -174,9 +174,9 @@ class PostingScheduleAdmin(CityScopedAdmin, admin.ModelAdmin):
         now = timezone.now()
         counts = self.scope_by_city(request, PostingSchedule.objects.all()).aggregate(
             all=Count('id'),
-            upcoming=Count('id', filter=Q(is_posted=False, scheduled_time__gte=now)),
+            upcoming=Count('id', filter=Q(is_posted=False, scheduled_time__gte=now) & ~Q(status='Skipped')),
             overdue=Count('id', filter=Q(is_posted=False,
-                                         scheduled_time__lt=now - PUBLISH_GRACE)),
+                                         scheduled_time__lt=now - PUBLISH_GRACE) & ~Q(status='Skipped')),
             posted=Count('id', filter=Q(is_posted=True)),
         )
         base_url = reverse('admin:content_generator_postingschedule_changelist')
