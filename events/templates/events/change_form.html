@@ -93,6 +93,27 @@
             initial_event = getEventValues()
         }, false);
 
+        {% if can_publish_now %}
+        window.addEventListener('load', function () {
+            const publishForm = document.getElementById('publish-now-form');
+            const button = document.getElementById('btn-publish-now');
+            const form = document.getElementById('events2post_form');
+            const snapshot = () => new URLSearchParams(new FormData(form)).toString();
+            const saved = snapshot();
+            button.addEventListener('click', function (event) {
+                event.preventDefault();
+                if (saved !== snapshot() || form.querySelector('input[type=file]')?.files.length) {
+                    alert('Save your changes before publishing.');
+                    return;
+                }
+                if (confirm('Publish “{{ original.title|escapejs }}” to Telegram ({{ original.city.name|escapejs }}) now?')) {
+                    button.hidden = true;
+                    publishForm.submit();
+                }
+            });
+        });
+        {% endif %}
+
 
 
         function remakePost() {
@@ -393,6 +414,13 @@
 {% block object-tools %}
 {% endblock %}
 
+{% if can_publish_now %}
+<form id="publish-now-form" method="post">
+    {% csrf_token %}
+    <input type="hidden" name="_publish_now" value="{{ original.city_id }}">
+</form>
+{% endif %}
+
 <form {% if has_file_field %}enctype="multipart/form-data" {% endif %}{% if form_url %}action="{{ form_url }}" {% endif %}method="post" id="{{ opts.model_name }}_form" novalidate>{% csrf_token %}{% block form_top %}{% endblock %}
 <div>
 {% if is_popup %}<input type="hidden" name="{{ is_popup_var }}" value="1">{% endif %}
@@ -405,6 +433,9 @@
                 <a href="#" id="btn-remake-api" onclick="remakePostAPI()" class="button" alt="Remake post via external API (from form data)">Remake post API</a>
                 <a href="#" id="btn-new-ai" onclick="remakePostByAi()" class="button"  alt="It uses value of title, full_text, date_from, price, url">NEW Remake post by GPT</a>
                 <a href="#" onclick="hideFullText()" class="button" id="hide_full_text">Show full text</a>
+                {% if can_publish_now %}
+                <a href="#" id="btn-publish-now" class="button">Publish now ({{ original.city.name }})</a>
+                {% endif %}
                 <span id="api-status" style="margin-left:8px;"></span>
             </div>
         {% endblock %}

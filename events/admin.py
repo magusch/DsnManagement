@@ -5,7 +5,7 @@ from django.contrib import admin, messages
 from django.contrib.admin.views.main import ChangeList
 from django.core import signing
 from django.core.exceptions import PermissionDenied
-from django.http import HttpResponseBadRequest, JsonResponse
+from django.http import HttpResponseBadRequest, HttpResponseRedirect, JsonResponse
 from django.views.decorators.http import require_http_methods
 from city.models import City
 from django.utils.translation import ngettext
@@ -429,6 +429,53 @@ class Events2PostAdmin(EventReadAdminMixin, CityScopedAdmin, admin.ModelAdmin):
 
     DEFAULT_HIDDEN_STATUSES = ['Posted', 'Spam', 'OnlyApi', 'Expired', 'Duplicate']
     UPCOMING_STATUSES = ['ReadyToPost', 'OnlyApi', 'Posted', 'Duplicate']
+
+    def can_publish_now(self, request, event):
+        return (
+            self.selected_city(request) in (City.ALL, event.city_id)
+            and event.city_id != City.ALL and event.status in ('ReadyToPost', 'Error')
+            and not event.post_url and bool(event.post.strip())
+        )
+
+    def render_change_form(self, request, context, *args, **kwargs):
+        event = context.get('original')
+        context['can_publish_now'] = (
+            request.method == 'GET' and event and self.has_change_permission(request, event)
+            and self.can_publish_now(request, event)
+        )
+        return super().render_change_form(request, context, *args, **kwargs)
+
+    def change_view(self, request, object_id, form_url='', extra_context=None):
+        if request.method != 'POST' or '_publish_now' not in request.POST:
+            return super().change_view(request, object_id, form_url, extra_context)
+
+        event = self.get_object(request, object_id)
+        if not event or not self.has_change_permission(request, event):
+            raise PermissionDenied
+        if request.POST.get('_publish_now') != event.city_id:
+            return HttpResponseBadRequest('Check the event city before publishing.')
+        if not self.can_publish_now(request, event):
+            self.message_user(request, 'This post is unavailable for publishing.', messages.ERROR)
+        else:
+            response, error = utils.channel_api_request({
+                'method': 'POST',
+                'api_url': f'api/events/{event.pk}/publish-now',
+                'params': {'city': event.city_id},
+            })
+            try:
+                result = response.json() if response is not None and not error else {}
+            except ValueError:
+                result = {}
+            if (isinstance(result, dict) and result.get('status') == 'success'
+                    and result.get('event_id') == event.pk and result.get('city') == event.city_id
+                    and result.get('message_id')):
+                self.message_user(request, f"Published to Telegram ({event.city_id}): {result.get('post_url') or result['message_id']}")
+            elif error and response is not None:
+                self.message_user(request, f"Telegram publication error — {error}", messages.ERROR)
+            else:
+                self.message_user(request, "Publication unconfirmed. Check Telegram before retrying.", messages.ERROR)
+            invalidate_events2post_summary()
+        return HttpResponseRedirect(request.get_full_path())
 
     def get_changelist(self, request, **kwargs):
         return Events2PostChangeList

@@ -1,4 +1,5 @@
 import json
+from urllib.parse import unquote, urlsplit
 
 import markdown
 
@@ -413,6 +414,9 @@ def proxy_request_to_channel_api(request):
     if request.method == "POST":
 
         data = add_city_to_proxy_request(json.loads(request.body), request)
+        # Publishing requires the CSRF-protected admin view and change permission.
+        if unquote(urlsplit(data['api_url']).path).rstrip('/').endswith('/publish-now'):
+            return JsonResponse({'error': 'Publish from the event change form.'}, status=403)
         response, error = utils.channel_api_request(data)
 
         if response is not None:
